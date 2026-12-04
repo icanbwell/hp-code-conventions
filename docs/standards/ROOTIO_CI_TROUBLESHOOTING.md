@@ -23,6 +23,23 @@ that split is the root of most confusion:
 container to match CI. Don't bind-mount the repo into the container for `npm install` — it's dramatically
 slower than `docker cp`-ing the repo in, installing, then copying `package.json`/`package-lock.json` back out.
 
+`apt` on a laptop needs basic-auth credentials, and a personal Artifactory token does not satisfy it
+(observed: basic auth returns 401, the same token as a bearer header returns 200). Skip `apt`: download
+the `.deb` directly with a bearer token, copy it into the container, and `dpkg -i` it. Use the version
+CI installed (its `Install rootio_patcher` step logs `Get:1 ... rootio-patcher arm64 <version>`), and
+install CI's npm in the container as well (`npm i -g npm@<A.B.C>`, see the verification loop):
+
+```bash
+curl -fsS -H "Authorization: Bearer $ARTIFACTORY_TOKEN" -o rootio-patcher.deb \
+  https://artifacts.bwell.com/artifactory/private-debian/pool/rootio-patcher_<version>_arm64.deb
+docker cp rootio-patcher.deb <container>:/tmp/ && docker exec <container> dpkg -i /tmp/rootio-patcher.deb
+```
+
+Before changing anything, check that the container matches CI: with the repo's unmodified
+`package.json` and `package-lock.json`, `rootio_patcher npm remediate --package-manager=npm --dry-run`
+should list the same packages CI reported. Keep tokens out of the repo (a temporary npm userconfig
+outside it, deleted afterwards).
+
 **The single most important habit here:** a lockfile that passes `npm ci` locally is *not* proof it will
 pass in CI. Several of the failure modes below are individually deterministic once you understand the
 mechanism, but look exactly like flaky/nondeterministic CI from the outside — because the thing that
@@ -95,6 +112,11 @@ silently reintroduced it after it had already been removed once.
 reaches the target — inspect `npm install`'s `ERESOLVE overriding peer dependency` output, which names
 the override that actually won.
 
+**Note:** `rootio_patcher` can write this shape itself. A Dec 2026 `ui-platform` run added a flat
+`cross-spawn@7.0.6` override plus nested `cross-spawn` overrides under several scopes, and three fresh
+`npm ci` runs still passed. Redundancy raises the risk; it is not a failure by itself. Verify with
+repeated fresh installs, and remove the nested entries only if the symptoms above appear.
+
 ### 2. The CVE feed is a moving target
 
 `rootio_patcher`'s vulnerability database updates continuously. A clean local check can go stale by the
@@ -137,6 +159,17 @@ false "it passes." The exact same files can pass 3x clean local `npm ci` runs un
 then instantly reproduce (or resolve) CI's exact result when re-tested with CI's actual npm version via
 `npx -y npm@<version> ci`. Always check the CI job's real npm version (see the verification loop above)
 — don't trust whatever's installed globally on your machine.
+
+**Observed once, cause not isolated:** on `icanbwell/ui-platform` (PR 5615, Dec 2026), applying 4 patch
+bumps with `npm install --package-lock-only` on a Mac (Node 24.14, npm 11.11, overrides edited by hand)
+produced a ~970-line lockfile diff. It included `esbuild` moving from a patched build to an unpatched
+`0.28.2` and the top-level `cross-spawn` disappearing. The same bumps applied by
+`rootio_patcher npm remediate --dry-run=false` + `npm install` in a container with CI's exact npm
+(11.21.3) changed 6 lockfile entries. The two runs differed in both the npm version and who wrote the
+overrides, so which one mattered is unknown. Practical rule: regenerate in the CI-matching container, let
+the patcher write the overrides, and sanity-check the lockfile diff. The number of changed entries
+should be about the number of packages the patcher listed. If unrelated packages moved, discard the
+lockfile (`git checkout -- package-lock.json`) and redo it.
 
 ### 5. JFrog's virtual registry passes through origin URLs unchanged
 
@@ -230,6 +263,14 @@ rm package-lock.json
 npm install --package-lock-only
 rootio_patcher npm remediate --package-manager=npm --dry-run   # should report "No patches needed"
 ```
+
+**Refinement (observed once on `icanbwell/ui-platform`, Dec 2026):** an incremental `npm install` right
+after `rootio_patcher npm remediate --dry-run=false`, run in a container with CI's npm, converged in one
+pass. The next `--dry-run` printed "No patches needed", three fresh `npm ci` runs passed, and the
+lockfile diff was small. The dry-run is the arbiter, not the update style: try the incremental update
+first, and fall back to the delete-and-resolve fix above only if `--dry-run` keeps listing the same
+packages. Starting from a fresh lockfile re-resolves every dependency, so use it when needed, not by
+default.
 
 ## Java / Gradle
 

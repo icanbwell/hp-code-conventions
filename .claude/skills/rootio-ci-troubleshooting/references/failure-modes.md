@@ -49,6 +49,11 @@ grep -n -B1 '"pkg":' package.json      # nested overrides for this package
 reaches it. Regenerate the lockfile (`npm install`, 2-3 times — see #3) and re-verify with a fresh
 `npm ci` run 2-3 times in a row before trusting it.
 
+**Note:** `rootio_patcher` can write this shape itself. A Dec 2026 `ui-platform` run added a flat
+`cross-spawn@7.0.6` override plus nested `cross-spawn` overrides under several scopes, and three fresh
+`npm ci` runs still passed. Redundancy raises the risk; it is not a failure by itself. Verify with
+repeated fresh installs, and remove the nested entries only if the symptoms above appear.
+
 ## 2. The CVE feed is a moving target
 
 **Symptom:** `validate-packages` finds a new CVE that your local `rootio_patcher` run, done minutes
@@ -152,6 +157,17 @@ version.
 npx -y npm@<CI's exact version> install
 rm -rf node_modules && npx -y npm@<CI's exact version> ci   # 2-3 times
 ```
+
+**Observed once, cause not isolated:** on `icanbwell/ui-platform` (PR 5615, Dec 2026), applying 4 patch
+bumps with `npm install --package-lock-only` on a Mac (Node 24.14, npm 11.11, overrides edited by hand)
+produced a ~970-line lockfile diff. It included `esbuild` moving from a patched build to an unpatched
+`0.28.2` and the top-level `cross-spawn` disappearing. The same bumps applied by
+`rootio_patcher npm remediate --dry-run=false` + `npm install` in a container with CI's exact npm
+(11.21.3) changed 6 lockfile entries. The two runs differed in both the npm version and who wrote the
+overrides, so which one mattered is unknown. Practical rule: regenerate in the CI-matching container, let
+the patcher write the overrides, and sanity-check the lockfile diff. The number of changed entries
+should be about the number of packages the patcher listed. If unrelated packages moved, discard the
+lockfile (`git checkout -- package-lock.json`) and redo it.
 
 ## 5. JFrog's virtual registry passes through origin URLs unchanged
 
@@ -384,5 +400,13 @@ rm package-lock.json
 npm install --package-lock-only          # inside the Debian/ARM64 container matching CI
 rootio_patcher npm remediate --package-manager=npm --dry-run   # should report "No patches needed"
 ```
+
+**Refinement (observed once on `icanbwell/ui-platform`, Dec 2026):** an incremental `npm install` right
+after `rootio_patcher npm remediate --dry-run=false`, run in a container with CI's npm, converged in one
+pass. The next `--dry-run` printed "No patches needed", three fresh `npm ci` runs passed, and the
+lockfile diff was small. The dry-run is the arbiter, not the update style: try the incremental update
+first, and fall back to the delete-and-resolve fix above only if `--dry-run` keeps listing the same
+packages. Starting from a fresh lockfile re-resolves every dependency, so use it when needed, not by
+default.
 
 *(Contributed by amandaglz.)*
