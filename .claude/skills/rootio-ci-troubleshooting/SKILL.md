@@ -50,6 +50,23 @@ that split is the root of most confusion:
 container to match CI. Don't bind-mount the repo into the container for `npm install` — it's dramatically
 slower than `docker cp`-ing the repo in, installing, then copying `package.json`/`package-lock.json` back out.
 
+`apt` on a laptop needs basic-auth credentials, and a personal Artifactory token does not satisfy it
+(observed: basic auth returns 401, the same token as a bearer header returns 200). Skip `apt`: download
+the `.deb` directly with a bearer token, copy it into the container, and `dpkg -i` it. Use the version
+CI installed (its `Install rootio_patcher` step logs `Get:1 ... rootio-patcher arm64 <version>`), and
+install CI's npm in the container as well (`npm i -g npm@<A.B.C>`, see the verification loop):
+
+```bash
+curl -fsS -H "Authorization: Bearer $ARTIFACTORY_TOKEN" -o rootio-patcher.deb \
+  https://artifacts.bwell.com/artifactory/private-debian/pool/rootio-patcher_<version>_arm64.deb
+docker cp rootio-patcher.deb <container>:/tmp/ && docker exec <container> dpkg -i /tmp/rootio-patcher.deb
+```
+
+Before changing anything, check that the container matches CI: with the repo's unmodified
+`package.json` and `package-lock.json`, `rootio_patcher npm remediate --package-manager=npm --dry-run`
+should list the same packages CI reported. Keep tokens out of the repo (a temporary npm userconfig
+outside it, deleted afterwards).
+
 **The single most important habit this skill teaches:** a lockfile that passes `npm ci` locally is *not*
 proof it will pass in CI. Several of the failure modes below are individually deterministic once you
 understand the mechanism, but look exactly like flaky/nondeterministic CI from the outside — because the
@@ -57,10 +74,36 @@ thing that differs between your local run and CI's isn't the files, it's somethi
 (npm version, `.npmrc` resolution, GitHub token scope). Chase the actual mechanism, not "try again and
 hope."
 
+### Recommended local remediation order
+
+*(Confirmed by amandaglz.)* Run these in order — earlier steps make later ones diagnosable instead of
+confusing:
+
+```bash
+npm install
+npm run format          # should come clean; fix this first if it doesn't
+rootio_patcher npm remediate --package-manager=npm --dry-run
+# if it reports patches needed:
+rootio_patcher npm remediate --package-manager=npm --dry-run=false
+npm install
+npm run eslint
+```
+
+Doing `format` before the `rootio_patcher` dry-run matters because an already-dirty formatting state
+makes it harder to tell which diff lines came from your own changes versus the override rewrite.
+Running `eslint` last, after the second `npm install`, catches anything the override change disturbed
+(e.g. a package whose patched build changes its exports shape) without noise from unrelated formatting
+drift. See [failure-modes.md#2](references/failure-modes.md#2-the-cve-feed-is-a-moving-target) for what
+to do when the dry-run/install loop doesn't converge on the first pass — this is expected, not a sign
+you did something wrong.
+
 ## Fast triage: match the error to a failure mode
 
 Read the exact error from `gh run view --repo <org>/<repo> --job <job-id> --log-failed` (or
-`--log-failed` on the specific failed step) before guessing. The error shape tells you which of the eleven
+`--log-failed` on the specific failed step) before guessing. `--log-failed` refuses while the overall
+run is still in progress; a finished job's log can be read earlier with
+`gh api --allow-escape-sequences repos/<org>/<repo>/actions/jobs/<job-id>/logs` (strip the ANSI codes
+with `sed -E 's/\x1b\[[0-9;]*m//g'`). The error shape tells you which of the eleven
 failure modes in `references/failure-modes.md` you're looking at:
 
 | Error you're seeing | Likely failure mode | Read |
